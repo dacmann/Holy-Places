@@ -335,6 +335,13 @@ struct PlaceDetailView: View {
         horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom == .pad
     }
 
+    /// Settings → Display & Brightness → More Space. The point grid gets larger
+    /// and the screen scale drops below the native scale.
+    private var isMoreSpaceZoom: Bool {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return false }
+        return UIScreen.main.scale > UIScreen.main.nativeScale
+    }
+
     private let baptismsBlue = Color("BaptismsBlue")
     private let titleFont = Font.custom("Baskerville", size: 22)
     private let bodyFont = Font.custom("Baskerville", size: 17)
@@ -344,11 +351,13 @@ struct PlaceDetailView: View {
         GeometryReader { geo in
             ZStack {
                 VStack(alignment: .leading, spacing: 0) {
-                    photoPager
-                        .frame(maxWidth: .infinity)
-                        .frame(height: photoHeight(in: geo))
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
+                    if showsPhoto(in: geo) {
+                        photoPager
+                            .frame(maxWidth: .infinity)
+                            .frame(height: photoHeight(in: geo))
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                    }
                     metaRow
                         .padding(.top, 8)
                     nameSection
@@ -384,10 +393,20 @@ struct PlaceDetailView: View {
             }
     }
 
+    /// A sideways iPhone has too little height for the photo and the place details.
+    /// Duo keeps the photo, including when a fold is open.
+    private func showsPhoto(in geo: GeometryProxy) -> Bool {
+        let isLandscape = geo.size.width > geo.size.height
+        if isLandscape, UIDevice.current.userInterfaceIdiom == .phone, !UIDevice.current.isDuo {
+            return false
+        }
+        return true
+    }
+
     private func photoHeight(in geo: GeometryProxy) -> CGFloat {
         let isLandscape = geo.size.width > geo.size.height
         if isRegularWidth && isLandscape {
-            return geo.size.height * 0.70
+            return geo.size.height * 0.62
         }
         return geo.size.height * (isRegularWidth ? 0.50 : 0.38)
     }
@@ -472,10 +491,14 @@ struct PlaceDetailView: View {
             )
             let ordinalHeight: CGFloat = (model.ordinalText?.isEmpty == false) ? 24 : 0
             // Compact phones, including the smaller Pro, need a tighter fit box so the snippet scales down and leaves space around the text.
+            // Default iPad size is about two lines. More Space has room for a larger snippet of up to four lines.
             let snippetWidthInset: CGFloat = isRegularWidth ? 32 : 64
-            let snippetHeightInset: CGFloat = isRegularWidth ? 16 : 48
             let snippetWidth = max(geo.size.width - snippetWidthInset, 1)
-            let snippetHeight = max(geo.size.height - nameLayout.height - ordinalHeight - snippetHeightInset, 20)
+            let snippetMaxSize: CGFloat = isRegularWidth ? (isMoreSpaceZoom ? 34 : 26) : 22
+            let snippetMinSize: CGFloat = isRegularWidth ? (isMoreSpaceZoom ? 24 : 20) : 16
+            let snippetHeight = isRegularWidth
+                ? (isMoreSpaceZoom ? 176 : 72)
+                : max(geo.size.height - nameLayout.height - ordinalHeight - 48, 20)
             let snippetSize = model.snippetText.isEmpty
                 ? 17
                 : Self.fontSizeToFitRect(
@@ -483,8 +506,8 @@ struct PlaceDetailView: View {
                     fontName: "Baskerville",
                     width: snippetWidth,
                     height: snippetHeight,
-                    maxSize: isRegularWidth ? 26 : 22,
-                    minSize: 16
+                    maxSize: snippetMaxSize,
+                    minSize: snippetMinSize
                 )
 
             VStack(spacing: 6) {
@@ -505,7 +528,7 @@ struct PlaceDetailView: View {
                     Text(model.snippetText)
                         .font(.custom("Baskerville", size: snippetSize))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isRegularWidth ? .top : .center)
                         .padding(.horizontal, isRegularWidth ? 12 : 24)
                 } else {
                     Spacer(minLength: 0)
@@ -611,7 +634,7 @@ struct PlaceDetailView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(spacing: 8) {
+            VStack(spacing: isRegularWidth ? 4 : 8) {
                 if let info = model.place?.infoURL, !info.isEmpty {
                     actionButton("More Info") { actions.openURL(info) }
                 }
@@ -632,7 +655,7 @@ struct PlaceDetailView: View {
                 .font(buttonFont)
                 .foregroundColor(baptismsBlue)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .padding(.vertical, isRegularWidth ? 6 : 8)
         }
         .buttonStyle(.plain)
     }

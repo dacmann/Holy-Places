@@ -351,6 +351,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
     let visitLengthInSec = 600.0 // 10 minutes
     var visitElapsedTime: TimeInterval?
     var monitoredRegions: Dictionary<String, NSDate> = [:]
+    /// While a region crossing is being delivered, don't replace the regions that caused the launch.
+    var holdRegionRebuild = false
     var newFileParsed = false
     /// Bumps after a remote catalog is saved so screens created at launch can drop stale place objects.
     var placeCatalogGeneration = 0
@@ -427,6 +429,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
 //        SKPaymentQueue.default().add(self)
 //        UITextViewWorkaround.executeWorkaround()
         
+        holdRegionRebuild = launchOptions?[.location] != nil
         locationManager.delegate = self
         notificationManager.delegate = self
         
@@ -497,13 +500,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
             }
         }
         
-        // Add Quick Launch shortcut when authorized
+        // Add Quick Launch shortcut when authorized.
+        // A launch caused by a region crossing must not rebuild regions first — that can drop the exit event.
         let manager = CLLocationManager()
         if manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse {
             print("Location Services Authorized")
-            locationServiceSetup()
-            // Check if user is already inside any monitored regions (handles app termination case)
-            requestStateForMonitoredRegions()
+            refreshVisitMonitoring(rebuildRegions: !holdRegionRebuild)
+            if holdRegionRebuild {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    self?.holdRegionRebuild = false
+                    self?.refreshVisitMonitoring()
+                }
+            }
         }
         
         // Load quotes early for widget use
@@ -749,10 +757,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
     // MARK: - Location Services
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let location = locations.last, location.horizontalAccuracy >= 0 else { return }
         print("Location Update")
-        coordinateOfUser = manager.location
-        // Updated QuickLaunch shortcut
+        coordinateOfUser = location
         DetermineClosest()
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        print("Location error: \(error.localizedDescription)")
     }
     
     func locationManager(_ manager: CLLocationManager, didChangeAuthorization status: CLAuthorizationStatus) {
@@ -787,13 +799,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
             visitElapsedTime = 999  // default value to greater than 10 minutes
             print("Visited \(region.identifier) for undetermined amount of time")
         }
-        // create notification if visited more than 10 minutes
-//        if Int(visitElapsedTime!) > 599 {
-        // disable time crieria to see if it resolves consistency issue
-            holyPlaceVisited = region.identifier
-            dateHolyPlaceVisited = Date()
-            shouldNotify()
-//        }
+        guard notificationEnabled else { return }
+        // Notify on exit. The old 10-minute minimum dropped real visits when entry time was recorded late.
+        holyPlaceVisited = region.identifier
+        dateHolyPlaceVisited = Date()
+        shouldNotify()
     }
     
     func locationManager(_ manager: CLLocationManager, didStartMonitoringFor region: CLRegion) {
@@ -838,13 +848,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
     }
     
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        let manager = CLLocationManager()
-        switch(manager.authorizationStatus) {
+        switch manager.authorizationStatus {
         case .restricted, .denied:
             print("Access Denied/Restricted")
             UserDefaults.standard.set(false, forKey: "addVisitClosestPlace")
             UserDefaults.standard.set(true, forKey: "locationNotAllowed")
             UserDefaults.standard.set(false, forKey: "locationAllowed")
+            stopVisitRegions()
         case .notDetermined:
             print("Access Not Determined")
         case .authorizedAlways, .authorizedWhenInUse:
@@ -852,14 +862,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
             UserDefaults.standard.set(true, forKey: "locationAllowed")
             UserDefaults.standard.set(false, forKey: "locationNotAllowed")
             if notificationEnabled {
-                // Request authorization for Notifcation alerts and sounds
-                notificationManager.requestAuthorization(options: [.alert, .sound], completionHandler: { (permissionGranted, error) in
-                    print(error as Any)
-                })
+                notificationManager.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                    if let error {
+                        print("Notification authorization error: \(error.localizedDescription)")
+                    } else {
+                        print("Notification authorization granted: \(granted)")
+                    }
+                }
             }
-            locationManager.startMonitoringSignificantLocationChanges()
-            // Add Quick Launch Shortcut to record visit for nearest place
-            DetermineClosest()
+            refreshVisitMonitoring()
         @unknown default:
             print("Not handled")
         }
@@ -867,74 +878,107 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
     
     func locationServiceSetup() {
         locationManager.requestAlwaysAuthorization()
+        refreshVisitMonitoring()
+    }
+
+    /// Restarts the location service iOS requires on every launch, then points visit geofences at this phone's real location.
+    func refreshVisitMonitoring(rebuildRegions: Bool = true) {
+        let status = locationManager.authorizationStatus
+        guard status == .authorizedAlways || status == .authorizedWhenInUse else { return }
+
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
-        locationManager.allowsBackgroundLocationUpdates = true
-        locationManager.pausesLocationUpdatesAutomatically = false
+        if status == .authorizedAlways {
+            locationManager.allowsBackgroundLocationUpdates = true
+            locationManager.pausesLocationUpdatesAutomatically = false
+        }
+        locationManager.startMonitoringSignificantLocationChanges()
+
+        if status != .authorizedAlways {
+            print("Visit reminders need Location set to Always. Exits are not delivered while the app is closed.")
+        }
+        if locationManager.accuracyAuthorization == .reducedAccuracy {
+            print("Precise Location is off. Visit reminders cannot detect a temple.")
+        }
+        guard rebuildRegions, !holdRegionRebuild else { return }
+
+        let needsFix: Bool
+        if let location = locationManager.location, location.horizontalAccuracy >= 0 {
+            needsFix = Date().timeIntervalSince(location.timestamp) > 120
+        } else {
+            needsFix = true
+        }
+        if needsFix {
+            locationManager.requestLocation()
+        }
+        DetermineClosest()
+        if notificationEnabled {
+            requestStateForMonitoredRegions()
+        }
+    }
+
+    func stopVisitRegions() {
+        let monitored = Array(locationManager.monitoredRegions)
+        guard !monitored.isEmpty else { return }
+        for region in monitored {
+            print("Removing region for \(region.identifier)")
+            locationManager.stopMonitoring(for: region)
+        }
+    }
+
+    /// Keeps at most the 20 nearest places. Matches by name so a coordinate update can replace a stale region instead of filling the system limit.
+    func syncVisitRegions(placesSortedByDistance: [Temple]) {
+        let regionRadius = 100.0
+        let wanted = placesSortedByDistance
+            .filter { ($0.distance ?? .greatestFiniteMagnitude) < distanceFilter }
+            .prefix(20)
+        let wantedNames = Set(wanted.map(\.templeName))
+
+        let monitored = Array(locationManager.monitoredRegions)
+        for region in monitored where !wantedNames.contains(region.identifier) {
+            print("Removing region for \(region.identifier)")
+            locationManager.stopMonitoring(for: region)
+        }
+
+        for (index, place) in wanted.enumerated() {
+            let center = CLLocationCoordinate2D(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude)
+            if let existing = locationManager.monitoredRegions.first(where: { $0.identifier == place.templeName }) as? CLCircularRegion,
+               abs(existing.center.latitude - center.latitude) < 0.00001,
+               abs(existing.center.longitude - center.longitude) < 0.00001,
+               abs(existing.radius - regionRadius) < 0.5 {
+                continue
+            }
+            let region = CLCircularRegion(center: center, radius: regionRadius, identifier: place.templeName)
+            region.notifyOnEntry = true
+            region.notifyOnExit = true
+            print("Monitoring region \(index + 1) for \(place.templeName)")
+            locationManager.startMonitoring(for: region)
+        }
+        print("Visit reminders monitoring \(wanted.count) places")
     }
     
     // Update the Distance in the Place data arrays based on new location
     func DetermineClosest() {
-        let regionRadius = 100.0
-
-        // Check for notification criteria
         if notificationEnabled {
-            // Update distances for allPlaces (minus annunced temples) or activeTemples array based on filter
-            var placesForRegionMonitoring = allPlaces.filter {!announced.contains($0)}
-            
-            if notificationFilter {
-                // remove any non-temple regions being monitored since temple only notifications is enabled
-                for region in locationManager.monitoredRegions {
-                    // find region in array to determine if it is a temple
-                    if let found = placesForRegionMonitoring.firstIndex(where:{$0.templeName == region.identifier}) {
-                        if placesForRegionMonitoring[found].templeType != "T" {
-                            let region = CLCircularRegion(center: CLLocationCoordinate2D(latitude: placesForRegionMonitoring[found].coordinate.latitude, longitude: placesForRegionMonitoring[found].coordinate.longitude), radius: regionRadius, identifier: placesForRegionMonitoring[found].templeName)
-                            if locationManager.monitoredRegions.contains(region) {
-                                print("Removing region for \(placesForRegionMonitoring[found].templeName)")
-                                locationManager.stopMonitoring(for: region)
-                            }
-                        }
+            // Never fall back to Temple Square here. A missing fix used to replace this phone's regions with Salt Lake temples, and a coordinate mismatch then left the old regions stuck in the 20-region limit.
+            if holdRegionRebuild {
+                print("Visit regions unchanged — waiting for the current visit event")
+            } else if let fix = locationManager.location, fix.horizontalAccuracy >= 0 {
+                coordinateOfUser = fix
+                let placesForRegionMonitoring = notificationFilter ? activeTemples : allPlaces.filter { !announced.contains($0) }
+                if placesForRegionMonitoring.isEmpty {
+                    print("Visit regions unchanged — place list is empty")
+                } else {
+                    updateDistance(placesToUpdate: placesForRegionMonitoring)
+                    let sorted = placesForRegionMonitoring.sorted {
+                        ($0.distance ?? .greatestFiniteMagnitude) < ($1.distance ?? .greatestFiniteMagnitude)
                     }
+                    syncVisitRegions(placesSortedByDistance: sorted)
                 }
-                // Change to only temples
-                placesForRegionMonitoring = activeTemples
+            } else {
+                print("Visit regions unchanged — device location is not available yet")
             }
-            updateDistance(placesToUpdate: placesForRegionMonitoring)
-            placesForRegionMonitoring.sort { Int($0.distance!) < Int($1.distance!) }
-            
-            // remove any regions no longer close
-            for region in locationManager.monitoredRegions {
-                // find region in array to determine distance
-                
-                if let found = placesForRegionMonitoring.firstIndex(where:{$0.templeName == region.identifier}) {
-//                    print("region set for \(region.identifier) with a distance of \(placesForRegionMonitoring[found].distance!) meters")
-                    if placesForRegionMonitoring[found].distance! >= distanceFilter {
-                        // remove if further than distanceFilter
-                        let region = CLCircularRegion(center: CLLocationCoordinate2D(latitude: placesForRegionMonitoring[found].coordinate.latitude, longitude: placesForRegionMonitoring[found].coordinate.longitude), radius: regionRadius, identifier: placesForRegionMonitoring[found].templeName)
-                        if locationManager.monitoredRegions.contains(region) {
-                            print("Removing region for \(placesForRegionMonitoring[found].templeName)")
-                            locationManager.stopMonitoring(for: region)
-                        }
-                    }
-                }
-            }
-
-            // Update regions being monitored for up to 20 closest
-            var placeCount = 0
-            for place in placesForRegionMonitoring {
-                placeCount += 1
-                if placeCount > 20 {
-                    break
-                }
-                if place.distance! < distanceFilter {
-                    let region = CLCircularRegion(center: CLLocationCoordinate2D(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude), radius: regionRadius, identifier: place.templeName)
-                    if locationManager.monitoredRegions.contains(region) {
-                        print("Region already exists for \(place.templeName)")
-                    } else {
-                        print("Creating region \(placeCount) for \(place.templeName)")
-                        locationManager.startMonitoring(for: region)
-                    }
-                }
-            }
+        } else {
+            stopVisitRegions()
         }
         
         // Update Distance for currently viewed array in table
@@ -992,34 +1036,38 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
     
     // MARK: - Notifications
     func shouldNotify() {
-        
+        guard notificationEnabled, let placeName = holyPlaceVisited, let visitedDate = dateHolyPlaceVisited else {
+            holyPlaceVisited = nil
+            dateHolyPlaceVisited = nil
+            visitElapsedTime = nil
+            return
+        }
+
         let formatter = DateFormatter()
         formatter.dateFormat = "EEEE, MMMM dd, yyyy"
-        let dateVisited = formatter.string(from: dateHolyPlaceVisited!)
+        let dateVisited = formatter.string(from: visitedDate)
         
-        // Construct Notification
         let notifyContent = UNMutableNotificationContent()
         notifyContent.title = "Record Visit Reminder"
         notifyContent.body = """
-        You visited \(holyPlaceVisited ?? "<holyPlaceName>") on \(dateVisited).
+        You visited \(placeName) on \(dateVisited).
         
         Do you want to record your visit now?
         """
         notifyContent.categoryIdentifier = "recordVisitReminder"
-        notifyContent.userInfo = ["place":holyPlaceVisited as Any, "dateVisited":dateHolyPlaceVisited as Any]
+        notifyContent.userInfo = ["place": placeName, "dateVisited": visitedDate]
         notifyContent.sound = UNNotificationSound.default
         
-        
-        // Schedule delivery (ensure delay is at least 1 second to avoid crash/failure)
         let delayInSeconds = max(1, Int(notificationDelayInMinutes) * 60)
         let notifyTrigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(delayInSeconds), repeats: false)
-        let request = UNNotificationRequest(identifier: "visitReminder:\(holyPlaceVisited ?? "<holy place>")", content: notifyContent, trigger: notifyTrigger)
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: { (error) in
-            print(error as Any)
-        })
-        print("Notification requested for \(holyPlaceVisited ?? "<holyPlaceName>")")
+        let request = UNNotificationRequest(identifier: "visitReminder:\(placeName)", content: notifyContent, trigger: notifyTrigger)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                print("Visit reminder failed to schedule: \(error.localizedDescription)")
+            }
+        }
+        print("Notification requested for \(placeName)")
         
-        // Reset notification variables
         holyPlaceVisited = nil
         dateHolyPlaceVisited = nil
         visitElapsedTime = nil
@@ -1043,6 +1091,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, XMLParserDelegate, CLLoca
         print("Notification requested for data update")
     }
     
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void)
     {
         notificationData = response.notification.request.content.userInfo as NSDictionary

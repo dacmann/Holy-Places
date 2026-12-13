@@ -111,6 +111,8 @@ final class SettingsModel: ObservableObject {
         notificationEnabled = enabled
         if enabled {
             ad.locationServiceSetup()
+        } else {
+            ad.stopVisitRegions()
         }
     }
 
@@ -397,13 +399,14 @@ struct SettingsView: View {
                 .disabled(!model.notificationsEnabled)
                 .onChange(of: model.notifyTemplesOnly) { _, newValue in
                     notificationFilter = newValue
+                    ad.DetermineClosest()
                 }
             numberRow("Reminder Delay (in minutes)", text: $model.minutesDelayText, field: .minutesDelay)
                 .disabled(!model.notificationsEnabled)
         } header: {
             Text("Track Visit Reminder")
         } footer: {
-            Text("Enabling this notification feature will remind you to record your visit to a Holy Place a configurable number of minutes after your visit.\n\nNOTE: You must allow both Location \"Always\" and Notifications for this feature.")
+            Text("Enabling this notification feature will remind you to record your visit to a Holy Place a configurable number of minutes after your visit.\n\nNOTE: Location must be set to Always, Precise Location must be on, and Notifications must be allowed. Approximate location cannot detect a temple visit.")
         }
     }
 

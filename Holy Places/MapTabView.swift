@@ -1635,11 +1635,14 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "holyplaces.map-path")
     private var pathUsable = true
+    private var pathToken = ""
+    private var receivedPath = false
+    /// The current connection is too poor for Apple's tiles. Stay on the coastline until the path itself changes.
+    private var poorConnection = false
     private var fallbackOverlay: CoastlineTileOverlay?
     private var fallbackVisible = false
     private var watchGeneration = 0
     private var loadWatchTimer: Timer?
-    private var retryTimer: Timer?
     private var hasFinishedRegion = false
     private var finishedRegion = MKCoordinateRegion()
     private var finishedMapType: MKMapType = .standard
@@ -1655,7 +1658,6 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
         timelineWork?.cancel()
         pathMonitor.cancel()
         loadWatchTimer?.invalidate()
-        retryTimer?.invalidate()
     }
 
     override func viewDidLoad() {
@@ -1674,8 +1676,13 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
         markerProxy.owner = self
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let usable = path.status == .satisfied
+            var interfaces: [String] = []
+            if path.usesInterfaceType(.wifi) { interfaces.append("wifi") }
+            if path.usesInterfaceType(.cellular) { interfaces.append("cell") }
+            if path.usesInterfaceType(.wiredEthernet) { interfaces.append("wired") }
+            let token = interfaces.joined(separator: "+")
             DispatchQueue.main.async {
-                self?.applyPathUsable(usable)
+                self?.applyPath(usable: usable, token: token)
             }
         }
         pathMonitor.start(queue: pathQueue)
@@ -1723,7 +1730,9 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
             mapView.mapType = type
             hasFinishedRegion = false
             didLoadBasemap = false
-            if fallbackVisible && pathUsable {
+            if poorConnection || !pathUsable {
+                showFallback()
+            } else if fallbackVisible {
                 retryAppleBasemap()
             } else {
                 scheduleBasemapWatch()
@@ -2240,6 +2249,9 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
     }
 
     func mapViewDidFinishLoadingMap(_ mapView: MKMapView) {
+        // A weak connection can report a finished load after only some tiles arrive.
+        // Once the coastline is chosen, leave it up until the network path changes.
+        guard !poorConnection else { return }
         didLoadBasemap = true
         hasFinishedRegion = true
         finishedRegion = mapView.region
@@ -2250,8 +2262,6 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
     }
 
     func mapViewDidFailLoadingMap(_ mapView: MKMapView, withError error: Error) {
-        // A later tile request can fail while an earlier one is still pending.
-        // The load watch, not this callback, decides when the coastline appears.
         _ = error
     }
 
@@ -2262,33 +2272,35 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
         return MKOverlayRenderer(overlay: overlay)
     }
 
-    private func applyPathUsable(_ usable: Bool) {
-        let becameUsable = usable && !pathUsable
+    private func applyPath(usable: Bool, token: String) {
+        let improved = receivedPath && usable && (!pathUsable || token != pathToken)
+        receivedPath = true
         pathUsable = usable
+        pathToken = token
         if !usable {
-            retryTimer?.invalidate()
-            retryTimer = nil
-            scheduleBasemapWatch()
+            showFallback()
             return
         }
-        if becameUsable, fallbackVisible {
-            retryAppleBasemap()
-        }
+        guard improved, poorConnection || fallbackVisible else { return }
+        poorConnection = false
+        didLoadBasemap = false
+        hasFinishedRegion = false
+        retryAppleBasemap()
     }
 
     private func scheduleBasemapWatch() {
         loadWatchTimer?.invalidate()
         loadWatchTimer = nil
+        if poorConnection || !pathUsable {
+            showFallback()
+            return
+        }
         if pathUsable, didLoadBasemap {
             hideFallback()
             return
         }
         if regionMatchesLoadedMap() {
             hideFallback()
-            return
-        }
-        if !pathUsable {
-            showFallback()
             return
         }
         if fallbackVisible {
@@ -2324,6 +2336,7 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
     private func showFallback() {
         loadWatchTimer?.invalidate()
         loadWatchTimer = nil
+        poorConnection = true
         let dark = traitCollection.userInterfaceStyle == .dark
         if fallbackOverlay?.isDark != dark {
             if let overlay = fallbackOverlay {
@@ -2337,12 +2350,9 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
             fallbackVisible = true
             onBasemapFallback?(true)
         }
-        scheduleBasemapRetryIfNeeded()
     }
 
     private func hideFallback() {
-        retryTimer?.invalidate()
-        retryTimer = nil
         if let overlay = fallbackOverlay {
             mapView.removeOverlay(overlay)
             fallbackOverlay = nil
@@ -2352,17 +2362,8 @@ private final class HolyPlacesMapController: UIViewController, MKMapViewDelegate
         onBasemapFallback?(false)
     }
 
-    private func scheduleBasemapRetryIfNeeded() {
-        guard pathUsable, fallbackVisible, retryTimer == nil else { return }
-        let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
-            self?.retryAppleBasemap()
-        }
-        retryTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
     private func retryAppleBasemap() {
-        guard pathUsable else { return }
+        guard pathUsable, !poorConnection else { return }
         let generation = watchGeneration
         hideFallback()
         let region = mapView.region

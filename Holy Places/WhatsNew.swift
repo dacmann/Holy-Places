@@ -10,6 +10,16 @@ import Foundation
 
 enum WhatsNew {
     static let notesByVersion: [String: String] = [
+        "6.2": """
+            Visit notes scroll on their own, and the photo fills the space that remains.
+
+            Also:
+            - Place names on a visit stay a consistent size
+            - iPad place details give the snippet more room
+            - New temple quotes from the October 2026 general conference
+            - The map stays on the coastline drawing when service is very low
+            - Visit reminders appear even if Holy Places is open
+            """,
         "6.1": """
             iPhone Duo now has a layout of its own. Unfolded, the list and detail sit on either side of the fold. Folded, it behaves like a regular iPhone.
 

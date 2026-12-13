@@ -50,6 +50,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         applyPendingSiriRoute()
+        ad.refreshVisitMonitoring()
     }
 
     @objc private func siriRouteRequested() {
@@ -149,10 +150,8 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         
         ad.saveContext()
         
-        // Add Quick Launch shortcut when authorized
-        let manager = CLLocationManager()
-        if manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse {
-            ad.locationServiceSetup()
+        if ad.locationManager.authorizationStatus == .authorizedAlways || ad.locationManager.authorizationStatus == .authorizedWhenInUse {
+            ad.refreshVisitMonitoring()
         }
     }
     

@@ -297,7 +297,7 @@ struct SummaryView: View {
             let regularWidth = isRegularWidth
             VStack(spacing: 0) {
                 quoteHeader(regularWidth: regularWidth, landscape: landscape)
-                if ListSplit.usesHingeArrangement {
+                if ListSplit.usesHingeArrangement, UIDevice.current.isDuo {
                     achievementsButton(regularWidth: regularWidth)
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 28)
